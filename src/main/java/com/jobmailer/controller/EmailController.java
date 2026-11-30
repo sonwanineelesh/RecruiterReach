@@ -13,6 +13,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.mail.MailAuthenticationException;
+import org.springframework.mail.MailException;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
@@ -25,7 +27,6 @@ import java.util.*;
 public class EmailController {
 
     private static final Logger log = LoggerFactory.getLogger(EmailController.class);
-    private static final String FIXED_SUBJECT = "Application for Senior Java Developer";
     private static final String FIXED_BODY = """
             Hi team,
 
@@ -55,6 +56,12 @@ public class EmailController {
         this.maxRecipients = maxRecipients;
         this.configuredSenderEmail = configuredSenderEmail;
         this.configuredSenderPassword = configuredSenderPassword;
+        if (delayMs < 0) {
+            throw new IllegalArgumentException("app.mail.delay-ms must be zero or greater.");
+        }
+        if (maxRecipients < 1) {
+            throw new IllegalArgumentException("app.mail.max-recipients must be at least 1.");
+        }
     }
 
     /** Renders the email for the first recipient so you can check it before sending. */
@@ -101,7 +108,13 @@ public class EmailController {
         for (int i = 0; i < recipients.size(); i++) {
             RecipientDto r = recipients.get(i);
             results.add(sendOne(request, r, attachment, attachmentName, senderEmail, senderPassword));
-            if (i < recipients.size() - 1) pause();
+            if (i < recipients.size() - 1 && !pause()) {
+                for (int remaining = i + 1; remaining < recipients.size(); remaining++) {
+                    results.add(new SendResult(recipients.get(remaining).email(), false,
+                            "Not sent because the batch was interrupted. Retry this recipient."));
+                }
+                break;
+            }
         }
         return results;
     }
@@ -121,9 +134,18 @@ public class EmailController {
             mail.send(r.email(), subject.text(), body.text(), attachment, attachmentName,
                     senderEmail, senderPassword);
             return new SendResult(r.email(), true, "Sent");
-        } catch (Exception e) {
-            log.warn("Failed to send to {}", r.email(), e);
-            return new SendResult(r.email(), false, "Failed: " + e.getMessage());
+        } catch (MailAuthenticationException e) {
+            log.warn("Mail authentication failed for recipient {}", r.email(), e);
+            return new SendResult(r.email(), false,
+                    "Authentication failed. Check the sender email and Gmail App Password.");
+        } catch (MailException e) {
+            log.warn("Mail provider rejected delivery for recipient {}", r.email(), e);
+            return new SendResult(r.email(), false,
+                    "The mail provider could not deliver this email. Check the recipient and mail settings.");
+        } catch (jakarta.mail.MessagingException e) {
+            log.warn("Could not prepare email for recipient {}", r.email(), e);
+            return new SendResult(r.email(), false,
+                    "The email could not be prepared. Check the recipient and uploaded attachment.");
         }
     }
 
@@ -144,7 +166,7 @@ public class EmailController {
     }
 
     private String subjectTemplate(SendRequest request) {
-        return request.fixedTemplate() ? FIXED_SUBJECT : request.subject();
+        return request.subject();
     }
 
     private String bodyTemplate(SendRequest request) {
@@ -157,11 +179,14 @@ public class EmailController {
         return new ArrayList<>(unique.values());
     }
 
-    private void pause() {
+    private boolean pause() {
+        if (delayMs == 0) return true;
         try {
             Thread.sleep(delayMs);
+            return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return false;
         }
     }
 }
